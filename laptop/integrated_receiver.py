@@ -1,8 +1,8 @@
-"""Task #16: UDP 5000 (ESP32) + ZeroMQ PULL 5555 (RPi) + korelacja SHOT/VIDEO_FRAME.
+"""Tasks #16 i #23: odbior UDP ESP32 + ZeroMQ RPi, korelacja i zapis sesji.
 
-Uruchamiaj z katalogu repozytorium:
-  python laptop/integrated_receiver.py --sync-csv laptop/logs/sync.csv --matches-csv laptop/logs/matches.csv
-Wymaga pyzmq: python -m pip install pyzmq
+Uruchom z korzenia repozytorium:
+  python laptop/integrated_receiver.py --record-session
+Wymaga pyzmq: python -m pip install -r laptop/requirements.txt
 """
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ import socket
 import time
 
 from correlation import Correlator, ImuInfo, MatchResult, ShotInfo, SyncQuality
-from receiver import Receiver, IMU_META, IMU_SAMPLE, SHOT
+from receiver import Receiver, IMU_META, IMU_SAMPLE, SHOT, STATUS
+from session_logger import SessionLogger
 from video_stream import VideoPump
 
 MATCH_FIELDS = [
@@ -26,7 +27,8 @@ MATCH_FIELDS = [
 
 
 class MatchLogger:
-    def __init__(self, path: str | None):
+    def __init__(self, path: str | None, session_logger: SessionLogger | None = None):
+        self.session_logger = session_logger
         self.file = None
         self.writer = None
         if path:
@@ -53,6 +55,8 @@ class MatchLogger:
             'sync_drift_ppm': f'{q.drift_ppm:+.2f}' if q else '',
             'sync_rms_residual_us': f'{q.rms_residual_us:.1f}' if q else '',
         }
+        if self.session_logger is not None:
+            self.session_logger.record('matches', data)
         if self.writer is not None:
             self.writer.writerow(data)
             self.file.flush()
@@ -72,42 +76,78 @@ class MatchLogger:
 
 class IntegratedUdpReceiver(Receiver):
     """Wykorzystuje CALE dekodowanie i model z #14, dopina obsluge zdarzen #16."""
-    def __init__(self, correlator: Correlator, csv_path: str | None = None):
+    def __init__(self, correlator: Correlator, csv_path: str | None = None,
+                 session_logger: SessionLogger | None = None):
         super().__init__(csv_path=csv_path)
         self.correlator = correlator
+        self.session_logger = session_logger
 
     def _handle_header(self, seq: int, t_send_us: int) -> bool:
         previous_session = self.session
         okay = super()._handle_header(seq, t_send_us)
         if self.session != previous_session:
             self.correlator.reset_esp_session()
+            if self.session_logger is not None:
+                self.session_logger.event('ESP_RESTART', self.session,
+                                          'Zresetowano model synchronizacji i bufory IMU')
         return okay
 
     def _handle_imu(self, payload: bytes) -> None:
         super()._handle_imu(payload)
-        # Do dalszej korelacji zachowujemy WSZYSTKIE probki, nie tylko ostatnia.
-        if not self.sync.ready:
+        # Rejestrujemy wszystkie probki, takze zanim model osiagna READY.
+        if not self.sync.ready and self.session_logger is None:
             return
-        count, _range, _reserved = IMU_META.unpack_from(payload)
+        count, sensor_range, _reserved = IMU_META.unpack_from(payload)
         for idx in range(count):
             t_us, ax, ay, az, gx, gy, gz = IMU_SAMPLE.unpack_from(
                 payload, IMU_META.size + idx * IMU_SAMPLE.size)
-            t_ns = self.sync.to_rpi_ns(t_us)
+            t_ns = self.sync.to_rpi_ns(t_us) if self.sync.ready else None
+            if self.session_logger is not None:
+                self.session_logger.record('imu', {
+                    'esp_epoch': self.session, 't_esp_us': t_us,
+                    't_rpi_ns': t_ns, 'ax': ax, 'ay': ay, 'az': az,
+                    'gx': gx, 'gy': gy, 'gz': gz,
+                    'sensor_range': sensor_range, 'sync_ready': int(t_ns is not None),
+                })
             if t_ns is not None:
                 self.correlator.add_imu(ImuInfo(t_us, t_ns, (ax, ay, az), (gx, gy, gz)))
 
     def _handle_shot(self, payload: bytes) -> None:
         before = self.unique_shots
-        super()._handle_shot(payload)  # deduplikacja i wypisanie przez #14
+        super()._handle_shot(payload)  # deduplikacja w odbiorniku #14
         if self.unique_shots == before:
             return
-        shot_id, shot_t_us, _repeat = SHOT.unpack(payload)
+        shot_id, shot_t_us, repeat = SHOT.unpack(payload)
         fit = self.sync.fit
         quality = (SyncQuality(fit.samples_used, fit.min_rtt_us,
                                fit.drift_ppm, fit.rms_residual_us) if fit else None)
         shot_ns = self.sync.to_rpi_ns(shot_t_us)
+        if self.session_logger is not None:
+            self.session_logger.record('shots', {
+                'esp_epoch': self.session, 'shot_id': shot_id,
+                't_esp_us': shot_t_us, 't_rpi_ns': shot_ns,
+                'repeat': repeat, 'sync_ready': int(shot_ns is not None),
+            })
         self.correlator.add_shot(ShotInfo(self.session, shot_id, shot_t_us,
                                           shot_ns, quality))
+
+    def _handle_status(self, payload: bytes) -> None:
+        super()._handle_status(payload)
+        if self.session_logger is not None:
+            battery, rssi, flags, overruns = STATUS.unpack(payload)
+            self.session_logger.record('status', {
+                'esp_epoch': self.session,
+                't_send_esp_us': self.last_esp_send_us,
+                'battery_raw': battery,
+                'rssi_dbm': rssi,
+                'wifi_connected': int(bool(flags & 1)),
+                'imu_overruns': overruns,
+            })
+
+    def _handle_sync(self, payload: bytes) -> None:
+        super()._handle_sync(payload)
+        if self.session_logger is not None and self.last_sync_row is not None:
+            self.session_logger.record('sync', self.last_sync_row)
 
 
 def main():
@@ -118,6 +158,11 @@ def main():
     parser.add_argument('--sync-csv', default=None, help='CSV raportow SYNC (#14)')
     parser.add_argument('--matches-csv', default='laptop/logs/matches.csv',
                         help='CSV korelacji (puste pole --matches-csv "" wylacza zapis)')
+    parser.add_argument('--record-session', nargs='?', const='laptop/sessions', default=None,
+                        metavar='DIR', help='Zapisz kompletna sesje do osobnego katalogu (domyslnie laptop/sessions)')
+    parser.add_argument('--session-name', default='', help='Opcjonalna nazwa sesji zapisana w metadata.json')
+    parser.add_argument('--session-queue-size', type=int, default=32768,
+                        help='Maksymalna kolejka wierszy CSV w pamieci (domyslnie 32768)')
     parser.add_argument('--save-last-pgm', default=None, help='Zapisz ostatni odebrany obraz Y8 jako PGM przy wyjsciu')
     parser.add_argument('--frame-history-s', type=float, default=4.0)
     parser.add_argument('--max-delta-ms', type=float, default=25.0)
@@ -131,21 +176,37 @@ def main():
     except ImportError as exc:
         raise SystemExit('Brak pyzmq. Zainstaluj: python -m pip install pyzmq') from exc
 
-    matches = MatchLogger(args.matches_csv or None)
+    recorder = (SessionLogger(args.record_session,
+                              name=args.session_name,
+                              max_queue=args.session_queue_size,
+                              config={
+                                  'udp_bind': f'{args.host}:{args.port}',
+                                  'video_endpoint': args.video,
+                                  'max_delta_ms': args.max_delta_ms,
+                                  'max_wait_s': args.max_wait_s,
+                                  'frame_history_s': args.frame_history_s,
+                                  'calibration_ns': args.calibration_ns,
+                                  'imu_mode': 'raw int16 accel + gyro',
+                                  'video_mode': 'metadata only (no Y8 archive)',
+                              }) if args.record_session else None)
+    matches = MatchLogger(args.matches_csv or None, session_logger=recorder)
     correlation = Correlator(frame_history_s=args.frame_history_s,
                              max_delta_ms=args.max_delta_ms,
                              max_pending_s=args.max_wait_s,
                              calibration_ns=args.calibration_ns,
                              on_result=matches)
-    udp = IntegratedUdpReceiver(correlation, csv_path=args.sync_csv)
+    udp = IntegratedUdpReceiver(correlation, csv_path=args.sync_csv,
+                                session_logger=recorder)
     video = VideoPump(args.video, save_last_pgm=args.save_last_pgm)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.host, args.port))
     sock.settimeout(0.01)
     video.start()
     print(f'[START] UDP {args.host}:{args.port} | VIDEO PULL {args.video}', flush=True)
-    print('[START] Korelacja w czasie CLOCK_MONOTONIC RPi; C=0, srodek obrazu; '
-          'nie wykonujemy analizy pikseli.', flush=True)
+    print('[START] Korelacja w czasie CLOCK_MONOTONIC RPi; '
+          f'C={args.calibration_ns} ns, srodek obrazu; bez analizy pikseli.', flush=True)
+    if recorder is not None:
+        print(f'[SESSION] Zapis rozpoczęty: {recorder.path}', flush=True)
     last_print = time.monotonic()
     last_frames = 0
     try:
@@ -165,7 +226,8 @@ def main():
                     frame = video.queue.get_nowait()
                 except queue.Empty:
                     break
-                correlation.add_frame(frame)
+                if correlation.add_frame(frame) and recorder is not None:
+                    recorder.record_frame(frame, args.calibration_ns)
             correlation.expire()
             udp.print_status()
             now = time.monotonic()
@@ -191,6 +253,29 @@ def main():
         correlation.finish()
         udp.close()
         matches.close()
+        if recorder is not None:
+            path = recorder.close({
+                'udp_packets': udp.received,
+                'udp_missing_seq': udp.missing_seq,
+                'udp_invalid': udp.invalid,
+                'udp_out_of_order': udp.out_of_order,
+                'esp_epochs': udp.session,
+                'shots_unique': udp.unique_shots,
+                'shots_duplicates': udp.duplicate_shots,
+                'sync_reports': udp.sync_reports,
+                'video_frames_accepted': correlation.total_frames,
+                'video_frames_received': video.received,
+                'video_invalid': video.invalid,
+                'video_queue_drops': video.queue_drops,
+                'video_missing_frame_seq': correlation.missing_frames,
+                'video_missing_header_seq': correlation.missing_video_seq,
+                'video_restarts': correlation.frame_restarts,
+                'matches': correlation.matched,
+                'unsynced': correlation.unsynced,
+                'unresolved': correlation.unresolved,
+            })
+            print(f'[SESSION] Zapisano: {path} | kolejka_utracone={recorder.dropped} '
+                  f'| blad_zapisu={recorder.error or "brak"}', flush=True)
         print(f'[SUMMARY] UDP={udp.received} shots={udp.unique_shots} '
               f'frames={correlation.total_frames} matched={correlation.matched} '
               f'unsynced={correlation.unsynced} unresolved={correlation.unresolved} '

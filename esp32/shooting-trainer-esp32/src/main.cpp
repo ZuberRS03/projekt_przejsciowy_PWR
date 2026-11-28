@@ -21,7 +21,7 @@ constexpr int PIN_SCL = 5;
 constexpr int PIN_IMU_INT = 6;
 constexpr int PIN_TRIGGER = 7;
 
-constexpr int64_t DEBOUNCE_US = 100000;
+constexpr int64_t DEBOUNCE_US = 200000;
 constexpr int64_t SHOT_REPEAT_US = 5000;
 constexpr uint8_t IMU_BATCH_SIZE = 5;
 

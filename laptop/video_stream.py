@@ -9,6 +9,8 @@ from __future__ import annotations
 import queue
 import struct
 import threading
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 from correlation import FrameInfo
@@ -19,6 +21,14 @@ TYPE_VIDEO_FRAME = 16
 FORMAT_Y8 = 1
 # rpi/protocol.py: HEADER '<HBBIq' + VIDEO_META '<IqIIIHHHB' = 47 B
 FRAME_HEADER = struct.Struct('<HBBIqIqIIIHHHB')
+
+
+@dataclass(frozen=True)
+class FramePixels:
+    """Immutable Y8 image with metadata. Frame timestamps stay in RPi domain."""
+
+    frame: FrameInfo
+    pixels: bytes
 
 
 def decode_parts(parts) -> FrameInfo:
@@ -49,7 +59,8 @@ class VideoPump:
     """Odbior PULL na osobnym watku, diagnostyka drop-oldest kolejki metadanych."""
 
     def __init__(self, connect: str, max_queue: int = 512,
-                 save_last_pgm: str | None = None):
+                 save_last_pgm: str | None = None,
+                 preview_history_frames: int = 0):
         self.connect = connect
         self.queue: queue.Queue[FrameInfo] = queue.Queue(maxsize=max_queue)
         self.stop_event = threading.Event()
@@ -61,6 +72,27 @@ class VideoPump:
         self.last_error = ''
         self.save_path = Path(save_last_pgm) if save_last_pgm else None
         self.last_pixels = None
+        # GUI-only cache (disabled in the existing command-line receiver).
+        # Bounded by frame count; a 120-frame 640x360 cache uses about 28 MB.
+        if preview_history_frames < 0:
+            raise ValueError('preview_history_frames must be non-negative')
+        self._preview_lock = threading.Lock()
+        self._preview_history: deque[FramePixels] = deque(maxlen=max(1, preview_history_frames))
+        self._preview_enabled = preview_history_frames > 0
+
+    def latest_image(self) -> FramePixels | None:
+        """Return the freshest available image without blocking the video thread."""
+        with self._preview_lock:
+            return self._preview_history[-1] if self._preview_history else None
+
+    def frame_image(self, frame_seq: int, t_sensor_ns: int | None = None) -> FramePixels | None:
+        """Resolve an exact correlated video frame, rather than a nearby UI frame."""
+        with self._preview_lock:
+            for item in reversed(self._preview_history):
+                if (item.frame.frame_seq == frame_seq
+                        and (t_sensor_ns is None or item.frame.t_sensor_ns == t_sensor_ns)):
+                    return item
+        return None
 
     def start(self) -> None:
         self.thread.start()
@@ -97,8 +129,13 @@ class VideoPump:
                     self.invalid += 1
                     continue
                 self.received += 1
-                if self.save_path:
-                    self.last_pixels = (frame.width, frame.height, bytes(parts[1]))
+                if self.save_path or self._preview_enabled:
+                    pixels = bytes(parts[1])  # one bounded copy, opt-in for GUI
+                    if self.save_path:
+                        self.last_pixels = (frame.width, frame.height, pixels)
+                    if self._preview_enabled:
+                        with self._preview_lock:
+                            self._preview_history.append(FramePixels(frame, pixels))
                 try:
                     self.queue.put_nowait(frame)
                 except queue.Full:

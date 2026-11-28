@@ -1,4 +1,4 @@
-# Laptop — synchronizacja i korelacja strumieni (issue #14 + #16)
+# Laptop — synchronizacja, korelacja i sesje pomiarowe (#14, #16, #23)
 
 Ten katalog zawiera program uruchamiany **na laptopie Windows**. Łączy pakiety UDP
 z ESP32 (`IMU`, `SHOT`, `STATUS`, `SYNC_REPORT`) oraz klatki z Raspberry Pi
@@ -15,14 +15,17 @@ laptop/
 ├── clock_sync.py           # istniejący model ESP32 -> RPi (#14)
 ├── video_stream.py         # NOWE: odbiór/validacja ZeroMQ VIDEO_FRAME
 ├── correlation.py          # NOWE: watermark, bufory, powiązanie SHOT/IMU z klatką
-├── integrated_receiver.py  # NOWE: uruchomienie UDP + ZeroMQ + logowanie wyników
+├── integrated_receiver.py  # UDP + ZeroMQ + logowanie wyników (#16, #23)
+├── session_logger.py       # kolejka i zapis sesji do CSV/JSON (#23)
+├── export_session.py       # eksport zakonczonej sesji do ZIP (#23)
 ├── .gitignore
 ├── tests/
 │   ├── test_clock_sync.py
 │   ├── test_receiver.py
 │   ├── test_correlation.py
 │   ├── test_video_stream.py
-│   └── test_integration16.py
+│   ├── test_integration16.py
+│   └── test_session23.py
 └── README.md
 ```
 
@@ -109,6 +112,102 @@ metadane, co pozwala uniknąć zużywania pamięci przy ~120 fps × 230 KB.
 
 Zakończenie: `Ctrl+C`. Program podsumuje liczbę pakietów, klatek, strat i wyników korelacji.
 
+## Issue #23 — zapis i eksport sesji pomiarowych
+
+**Rejestrowanie jest opcjonalne** i nie zmienia dotychczasowego uruchomienia.
+Uruchom w głównym katalogu repozytorium (PowerShell):
+
+```powershell
+python laptop/integrated_receiver.py --record-session
+```
+
+Możesz też podać własny katalog nadrzędny oraz nazwę pomiaru:
+
+```powershell
+python laptop/integrated_receiver.py --record-session laptop/sessions --session-name "test_replika_na_biurku"
+```
+
+Po starcie zobaczysz `[SESSION] Zapis rozpoczęty: ...`. Nowa sesja otrzymuje
+unikalny katalog z datą i godziną lokalną, np. `laptop/sessions/2026-11-28_23-15-00/`.
+Po `Ctrl+C` zapisy są opróżniane z kolejki i powstaje `summary.json`.
+**Przy wymuszonym przerwaniu procesu lub utracie zasilania** ostatnie wiersze
+z bufora mogą zostać utracone, a `summary.json` może nie powstać.
+
+Struktura jednej sesji:
+
+```text
+metadata.json     czas startu (UTC), nazwa i parametry sesji, opis domen czasowych
+imu.csv           KAŻDA próbka ACC/GYRO: raw int16, epoka ESP, czas ESP i (gdy READY) RPi
+shots.csv         niepowtarzające się SHOT z ID, czasem i stanem synchronizacji
+frames.csv        zaakceptowane klatki: seq, SensorTimestamp, parametry i czas środka
+sync.csv          SYNC_REPORT oraz parametry aktualnego modelu zegara
+matches.csv       wynik korelacji SHOT ↔ VIDEO_FRAME i najbliższa próbka IMU
+status.csv        RSSI, status Wi-Fi, liczniki przepełnień z ESP32
+events.csv        zdarzenia techniczne (np. restart epoki ESP32)
+summary.json      liczniki transmisji, wyników korelacji i zapisu na dysk
+```
+
+**Ważne:** `imu.csv` i `shots.csv` zachowują surowe `t_esp_us` również,
+kiedy model pokazuje `WAITING`; pole `t_rpi_ns` jest wtedy puste. `session`
+w CSV synchronizacji i dopasowań to **epoka ESP32**, a nie nazwa folderu
+sesji. Czas `t_rpi_ns` pochodzi z modelu zegara RPi, natomiast `t_sensor_ns`
+pochodzi z metadanych kamery. Czas zegara laptopa z `events.csv` nie jest
+bezpośrednio porównywalny z czasem RPi.
+
+W tej wersji **nie zapisujemy strumienia pikseli Y8**, a jedynie metadane
+klatek (wystarczające do analizy korelacji czasowej). Zapis ostatniej klatki
+przez `--save-last-pgm` z #16 nadal działa niezależnie.
+
+Dane są gromadzone przez ograniczoną kolejkę w pamięci, której zapełnienie
+nie blokuje odbioru. Przy przeciążeniu zapisu w `summary.json` wzrasta
+`dropped_rows`; taki test należy uznać za niekompletny. `writer_error`
+pokazuje błąd zapisu. Rozmiar kolejki można zmienić przez
+`--session-queue-size 32768`.
+
+### Eksport sesji
+
+Po zakończeniu rejestrowania:
+
+```powershell
+python laptop/export_session.py laptop/sessions/2026-11-28_23-15-00
+```
+
+Powstaje archiwum ZIP obok katalogu sesji. Można wskazać inny plik:
+
+```powershell
+python laptop/export_session.py laptop/sessions/2026-11-28_23-15-00 --out laptop/exports/moj_test.zip
+```
+
+ZIP zawiera wyłącznie CSV i JSON z zakończonej sesji. Eksporter odrzuca
+niezamkniętą sesję (brak `summary.json`). Katalog `sessions/` jest ignorowany
+przez Git; nie dodawaj danych pomiarowych do repozytorium przez przypadek.
+
+### Test bez urządzeń
+
+```powershell
+python -m unittest discover -s laptop/tests -v
+```
+
+Test `test_session23.py` generuje sztuczne próbki, zdarzenia, raporty SYNC,
+restart ESP i klatki; sprawdza poprawność CSV, JSON oraz eksportu ZIP.
+Nie jest to zastępstwo testu z rzeczywistym ESP32 i RPi.
+
+### Próba sprzętowa przed zamknięciem #23
+
+1. Uruchom RPi i ESP32 jak dotychczas; uruchom odbiornik z `--record-session`.
+2. Sprawdź `IMU samples/s ~ 100`, `VIDEO frames/s ~ 120`, `SYNC/s ~ 1`.
+3. Wykonaj kilka ruchów repliki i 2–3 naciśnięcia spustu; sprawdź wpisy MATCH.
+4. Zakończ `Ctrl+C`, otwórz `imu.csv`, `shots.csv`, `frames.csv`, `matches.csv`.
+5. Zweryfikuj liczbę wierszy i brak `writer_error` oraz `dropped_rows` w `summary.json`.
+6. Uruchom eksport i sprawdź zawartość ZIP.
+7. Opcjonalnie zrestartuj ESP32 w trakcie nowej sesji: potwierdź `ESP_RESTART`,
+   osobne epoki i wpisy IMU bez przeliczonego RPi podczas `WAITING`.
+
+Oznaczanie **symulowanego SHOT z interfejsu GUI** będzie zrealizowane w #21.
+Nie należy traktować kliknięcia na laptopie jako precyzyjnego czasu RPi
+bez osobnego mechanizmu synchronizacji; najprościej powiązać znacznik
+z aktualnie dostępną klatką i jej timestampem RPi.
+
 ## Format VIDEO_FRAME (rzeczywisty kod RPi)
 
 W `rpi/protocol.py` jest `VIDEO_FRAME_HEADER = '<HBBIqIqIIIHHHB'`, 47 B,
@@ -187,3 +286,22 @@ Najważniejsze: `--video tcp://192.168.50.10:5555`, `--frame-history-s 4`,
 - [ ] Wynik zawiera różnicę czasową i diagnostykę synchronizacji, również przy brakach.
 - [ ] Testy jednostkowe i lokalny test ZeroMQ przechodzą bez błędów.
 - [ ] Potwierdzono poprawność w krótkim teście na sprzęcie.
+
+
+## GUI demonstracyjne — #21
+
+Nowy interfejs uruchamiany **zamiast** `integrated_receiver.py`:
+
+```powershell
+python -m pip install -r laptop/requirements.txt
+python laptop/desktop_gui.py --demo
+python laptop/desktop_gui.py
+```
+
+Panel zawiera podgląd kamery, dwa ostatnie zdarzenia SHOT / znaczników testowych,
+lewy pasek narzędzi, rejestrację sesji i lokalny reset modelu zegara.
+Opis i scenariusz testowy: [`GUI21_INSTRUKCJA.md`](GUI21_INSTRUKCJA.md).
+
+**Reset synchronizacji to tylko reset modelu na laptopie**, a symulowany strzał
+nie generuje zdarzeń spustu ESP32. Dane testowych znaczników zapisywane są
+w osobnym `markers.csv`.

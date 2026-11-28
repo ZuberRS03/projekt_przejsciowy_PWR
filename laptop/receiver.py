@@ -58,6 +58,7 @@ class Receiver:
         self.last_print = time.monotonic()
         self.csv_file = None
         self.csv_writer = None
+        self.last_sync_row: dict | None = None
 
         if csv_path:
             path = Path(csv_path)
@@ -83,6 +84,7 @@ class Receiver:
                 self.last_imu = None
                 self.last_imu_arrived_at = None
                 self.last_seq = None
+                self.last_sync_row = None
                 print(f'[RESTART] Nowa epoka zegara ESP32; sesja={self.session}. '
                       'Model synchronizacji wyzerowany.')
             else:
@@ -178,11 +180,10 @@ class Receiver:
         self.sync_reports += 1
         self.window_sync += 1
 
-        if self.csv_writer is not None:
-            p = self.sync.last_point
-            fit = self.sync.fit
-            assert p is not None
-            self.csv_writer.writerow({
+        p = self.sync.last_point
+        fit = self.sync.fit
+        assert p is not None
+        self.last_sync_row = {
                 'session': self.session,
                 't1_us': t1, 't2_ns': t2, 't3_ns': t3, 't4_us': t4,
                 'esp_mid_us': p.esp_mid_us,
@@ -196,7 +197,9 @@ class Receiver:
                 'b_us': f'{fit.b_us:.3f}' if fit else '',
                 'drift_ppm': f'{fit.drift_ppm:.3f}' if fit else '',
                 'rms_residual_us': f'{fit.rms_residual_us:.3f}' if fit else '',
-            })
+        }
+        if self.csv_writer is not None:
+            self.csv_writer.writerow(self.last_sync_row)
             self.csv_file.flush()
 
     def print_status(self) -> None:

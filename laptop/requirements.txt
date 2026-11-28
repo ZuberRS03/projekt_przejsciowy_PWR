@@ -1,2 +1,4 @@
 # Zaleznosc odbiornika ZeroMQ (#16). #14 uzywa tylko standardowej biblioteki.
 pyzmq>=25
+# GUI #21: wyswietlanie strumienia Y8 w Tkinterze
+Pillow>=10
