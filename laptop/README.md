@@ -1,5 +1,7 @@
 # Laptop — synchronizacja, korelacja i sesje pomiarowe (#14, #16, #23)
 
+> Aktualna procedura uruchomienia całego systemu (z GUI v2): [USER_GUIDE](../docs/USER_GUIDE.md). Poniższe sekcje #14/#16/#23 zawierają też historyczne instrukcje dla narzędzi konsolowych.
+
 Ten katalog zawiera program uruchamiany **na laptopie Windows**. Łączy pakiety UDP
 z ESP32 (`IMU`, `SHOT`, `STATUS`, `SYNC_REPORT`) oraz klatki z Raspberry Pi
 (`VIDEO_FRAME`, ZeroMQ PULL). Podstawą czasową jest `CLOCK_MONOTONIC` RPi.
@@ -95,8 +97,8 @@ metadane, co pozwala uniknąć zużywania pamięci przy ~120 fps × 230 KB.
 
 ## Krok 4 — test funkcjonalny
 
-1. Zostaw ESP32 i RPi włączone oraz — przy obecnym firmware — otwarty Serial Monitor
-   ESP32 (wcześniej test bez monitora ujawnił okresowe przerwy w transmisji).
+1. Zostaw ESP32 i RPi włączone. Serial Monitor jest opcjonalny i nie jest wymagany
+   do pracy aktualnego firmware; starszy problem z pracą bez monitora został rozwiązany.
 2. Uruchom program i sprawdź, czy `[VIDEO] frames/s` wynosi w przybliżeniu 120,
    `[RECEIVER] IMU samples/s` około 100, a `[RECEIVER] SYNC/s` około 1.
 3. Po zebraniu co najmniej 10 raportów SYNC po filtracji powinno pojawić się
@@ -203,10 +205,9 @@ Nie jest to zastępstwo testu z rzeczywistym ESP32 i RPi.
 7. Opcjonalnie zrestartuj ESP32 w trakcie nowej sesji: potwierdź `ESP_RESTART`,
    osobne epoki i wpisy IMU bez przeliczonego RPi podczas `WAITING`.
 
-Oznaczanie **symulowanego SHOT z interfejsu GUI** będzie zrealizowane w #21.
-Nie należy traktować kliknięcia na laptopie jako precyzyjnego czasu RPi
-bez osobnego mechanizmu synchronizacji; najprościej powiązać znacznik
-z aktualnie dostępną klatką i jej timestampem RPi.
+Oznaczanie testowego zdarzenia jest dostępne w GUI #21 jako **`GUI_MARK` (F9)**.
+Znacznik wskazuje widoczną klatkę i jej czas RPi, a czas kliknięcia na laptopie
+ma osobną domenę. Nie generuje SHOT z ESP32; rekordy trafiają do `markers.csv`.
 
 ## Format VIDEO_FRAME (rzeczywisty kod RPi)
 
