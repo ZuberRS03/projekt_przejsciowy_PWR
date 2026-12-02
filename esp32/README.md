@@ -1,6 +1,8 @@
 # ESP32-C3 — konfiguracja, akwizycja danych i transmisja UDP
 
-Dotyczy m.in. zadania [#10 Uruchomienie ESP32](https://github.com/ZuberRS03/projekt_przejsciowy_PWR/issues/10). Założenia komunikacji i synchronizacji opisano w [`docs/specyfikacja.md`](../../docs/specyfikacja.md).
+> Aktualna dokumentacja całego systemu: [architektura](../docs/ARCHITECTURE.md) i [instrukcja uruchomienia](../docs/USER_GUIDE.md).
+
+Dotyczy m.in. zadania [#10 Uruchomienie ESP32](https://github.com/ZuberRS03/projekt_przejsciowy_PWR/issues/10). Założenia komunikacji i synchronizacji opisano w [`docs/specyfikacja.md`](../docs/specyfikacja.md).
 
 ESP32-C3 stanowi moduł pomiarowo-komunikacyjny trenażera. Odczytuje akcelerometr i żyroskop, wykrywa sygnał spustu oraz wysyła dane przez Wi-Fi do **laptopa**, który obecnie wykonuje odbiór i dalsze przetwarzanie. Raspberry Pi będzie źródłem danych kamery i zegarem referencyjnym — synchronizacja z nim **nie jest jeszcze zaimplementowana**.
 
@@ -15,7 +17,7 @@ ESP32-C3 stanowi moduł pomiarowo-komunikacyjny trenażera. Odczytuje akcelerome
 | USB / Serial Monitor | USB-C z transmisją danych, `115200` baud (podczas testów `COM3`) |
 | IMU | Moduł sprzedawany jako MPU-6050, adres I²C `0x68`, `WHO_AM_I = 0x72` |
 | Odczyt IMU | 100 Hz, `DATA_RDY`, 6 osi jako surowe `int16_t` |
-| Sygnał spustu | PC817 → GPIO7, zbocze `RISING`, debouncing 100 ms |
+| Sygnał spustu | PC817 → GPIO7, zbocze `RISING`, debouncing 200 ms |
 | Wi-Fi | `mgr_zuber`, 2,4 GHz |
 | MAC ESP32 | `10:B4:1D:22:82:A8` |
 | IP ESP32 | `192.168.50.30` (rezerwacja DHCP na routerze) |
@@ -122,7 +124,7 @@ Ta zmiana była tylko obejściem diagnostycznym: katalog `.pio/` nie jest śledz
 
 - Przy zasilonej replice stan spoczynkowy GPIO7 wynosi **LOW**, a sygnał aktywacji pojawia się jako **HIGH**.
 - ISR na zboczu `RISING` zapisuje czas pierwszego impulsu.
-- Debouncing **100 ms** ignoruje kolejne impulsy w tym oknie, zachowując timestamp pierwszego zaakceptowanego zbocza.
+- Debouncing **200 ms** ignoruje kolejne impulsy w tym oknie, zachowując timestamp pierwszego zaakceptowanego zbocza.
 - Każde przyjęte zdarzenie otrzymuje `shot_id` i jest trzykrotnie wysyłane jako `SHOT`: bez zwłoki i z harmonogramem +5 ms, +10 ms. Odbiornik eliminuje duplikaty po `shot_id`.
 
 Rejestrowany jest czas elektrycznego sygnału spustu, **nie zweryfikowany czas opuszczenia lufy przez kulkę**.
@@ -145,7 +147,7 @@ Po podłączeniu laptopa do routera (Ethernet) uruchomić w katalogu projektu:
 python tools/udp_receiver.py
 ```
 
-Odbiornik korzysta wyłącznie ze standardowej biblioteki Pythona, nasłuchuje na `0.0.0.0:5000`, dekoduje `IMU`, `SHOT`, `STATUS`, wyświetla statystyki i wskazuje braki numerów `seq`. W zaporze Windows należy dopuścić ruch przychodzący UDP 5000 w sieci prywatnej. Następnie uruchomić firmware ESP32 i Serial Monitor.
+Odbiornik korzysta wyłącznie ze standardowej biblioteki Pythona, nasłuchuje na `0.0.0.0:5000`, dekoduje `IMU`, `SHOT`, `STATUS`, wyświetla statystyki i wskazuje braki numerów `seq`. W zaporze Windows należy dopuścić ruch przychodzący UDP 5000 w sieci prywatnej. Następnie uruchomić firmware ESP32; Serial Monitor jest opcjonalny i nie jest wymagany w normalnej pracy.
 
 Przykładowy oczekiwany komunikat:
 
@@ -175,3 +177,8 @@ W teście łączności licznik `imuSkipped` osiągnął **4**, ale nie zwiększa
 - Należy zweryfikować odporność komunikacji na zerwanie Wi-Fi, restarty i długotrwałą pracę, a także wykrywanie utraty próbek przed wysyłką.
 - Trzykrotna transmisja `SHOT` **nie gwarantuje** dostarczenia zdarzenia przy utracie sieci (brak ACK i trwałego bufora).
 - Analiza obrazu i ocena strzału są poza zakresem modułu ESP32.
+
+### Test kontrolny po zmianie debounce (28.11.2026)
+
+W aktualnym `src/main.cpp` ustawiono `DEBOUNCE_US = 200000` (200 ms).
+Test sesji `2026-11-28_23-55-43` wykazał **5 unikalnych SHOT przy 5 oddzielnych aktywacjach** i 5 dopasowań do klatek. Po ostatnim zdarzeniu nie zapisano dodatkowych SHOT podczas przytrzymania spustu. Wcześniejszy wynik testu z debounce 100 ms pozostawiono wyżej jako historyczny. Kompletny protokół jest w [`../docs/FINAL_TESTS.md`](../docs/FINAL_TESTS.md).
